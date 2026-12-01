@@ -1,0 +1,5 @@
+# ABOUTME: Home Assistant OS Add-on repository manifest for the Twinkly 700 3D Tree Engine.
+# ABOUTME: Allows installing and updating the add-on directly via HA Settings -> Add-on Store -> Repositories.
+name: Twinkly 700 3D Tree Add-on
+url: https://github.com/muttonworks/twinkly-tree-addon
+maintainer: Lord Phante

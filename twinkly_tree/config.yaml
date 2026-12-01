@@ -1,0 +1,24 @@
+# ABOUTME: Home Assistant OS Add-on manifest for the headless Twinkly 700 3D Tree Engine.
+# ABOUTME: Uses host_network for LAN UDP v3 streaming and homeassistant_api for live helper sync.
+name: "Twinkly 700 3D Tree Engine"
+description: "Headless 25 fps 3D volumetric shader & Tapo L920 backdrop engine for Twinkly HD 700 RGB+W strings."
+version: "1.0.0"
+slug: "twinkly_tree"
+init: false
+startup: application
+boot: auto
+host_network: true
+homeassistant_api: true
+arch:
+  - amd64
+  - aarch64
+options:
+  twinkly_ip: ""
+  byte_order: "WRGB"
+  fps: 25
+  paris_entity: "light.paris"
+schema:
+  twinkly_ip: str?
+  byte_order: list(WRGB|RGBW)
+  fps: int(10,32)
+  paris_entity: str?
