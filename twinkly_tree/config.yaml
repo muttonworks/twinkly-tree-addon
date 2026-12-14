@@ -2,7 +2,7 @@
 # ABOUTME: Uses host_network for LAN UDP v3 streaming and homeassistant_api for live helper sync.
 name: "Twinkly 700 3D Tree Engine"
 description: "Headless 25 fps 3D volumetric shader & Tapo L920 backdrop engine for Twinkly HD 700 RGB+W strings."
-version: "1.0.0"
+version: "1.0.1"
 slug: "twinkly_tree"
 init: false
 startup: application
