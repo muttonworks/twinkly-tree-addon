@@ -488,13 +488,23 @@ function connectHaWebSocket() {
     }
   });
 
-  ws.addEventListener('close', () => {
-    console.warn('[tree-daemon] HA WebSocket closed. Reconnecting in 5s...');
+  // A refused upgrade can fire 'error' with no 'close', so either one schedules the retry.
+  let reconnectScheduled = false;
+  const scheduleReconnect = () => {
+    if (reconnectScheduled) return;
+    reconnectScheduled = true;
+    console.warn('[tree-daemon] Reconnecting to Home Assistant in 5s...');
     setTimeout(connectHaWebSocket, 5000);
+  };
+
+  ws.addEventListener('close', () => {
+    console.warn('[tree-daemon] HA WebSocket closed');
+    scheduleReconnect();
   });
 
   ws.addEventListener('error', (err) => {
     console.warn('[tree-daemon] HA WebSocket error:', err.message || 'connection error');
+    scheduleReconnect();
   });
 }
 
