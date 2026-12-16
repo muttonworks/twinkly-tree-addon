@@ -46,6 +46,8 @@ function loadAddonOptions() {
     fps: Math.max(10, Math.min(32, Number(process.env.FPS ?? fileOpts.fps ?? 25))),
     parisEntity: process.env.PARIS_ENTITY ?? fileOpts.paris_entity ?? 'light.paris',
     healthPort: Number(process.env.HEALTH_PORT ?? 8099),
+    twinklyPort: Number(process.env.TWINKLY_PORT ?? 80),
+    liveCheckMs: Number(process.env.LIVE_CHECK_MS ?? 60_000),
     haBaseHttp,
     haWsUrl,
     haToken,
@@ -62,7 +64,7 @@ function twinklyHttp(ip, method, path, { headers = {}, body = null, timeoutMs = 
     }
 
     const req = http.request(
-      { host: ip, port: 80, path, method, headers: reqHeaders, timeout: timeoutMs },
+      { host: ip, port: config.twinklyPort, path, method, headers: reqHeaders, timeout: timeoutMs },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -171,6 +173,8 @@ let simTimeSec = 0;
 let lastTickMs = Date.now();
 let streamingActive = false;
 let streamTimer = null;
+let liveCheckTimer = null;
+let checkingLive = false;
 
 let savedParisState = null;
 let lastTapoKey = '';
@@ -191,7 +195,7 @@ async function haFetch(path, options = {}) {
   return res;
 }
 
-async function ensureTwinklyConnected(enterRtMode = true) {
+async function ensureTwinklyConnected(enterRtMode = true, forceLogin = false) {
   if (!twinklyIp) {
     twinklyIp = await discoverTwinklyIp(2000);
     if (!twinklyIp) throw new Error('Could not discover Twinkly controller on LAN');
@@ -199,36 +203,66 @@ async function ensureTwinklyConnected(enterRtMode = true) {
   }
 
   const stale = !twinklySession || Date.now() - twinklySession.obtainedAtMs > TOKEN_REFRESH_MS;
-  if (stale) {
-    const auth = await authenticateTwinkly(twinklyIp);
-    twinklySession = { ip: twinklyIp, ...auth, obtainedAtMs: Date.now() };
-    console.log(`[tree-daemon] Authenticated with Twinkly (${twinklyIp})`);
+  if (forceLogin || stale) await loginTwinkly();
 
-    try {
-      const layoutRes = await twinklyHttp(twinklyIp, 'GET', '/xled/v1/led/layout/full', {
-        headers: { 'X-Auth-Token': auth.tokenBase64 },
-      });
-      if (layoutRes.json && layoutRes.json.code === 1000 && Array.isArray(layoutRes.json.coordinates)) {
-        const parsed = parseTwinklyLayout(layoutRes.json);
-        if (parsed.length > 0) {
-          leds = parsed;
-          layoutSource = layoutRes.json.source || '3d';
-          console.log(`[tree-daemon] Loaded ${leds.length} LEDs from Twinkly (${layoutSource} scan)`);
-        }
+  if (enterRtMode) await postTwinklyMode('rt');
+}
+
+async function loginTwinkly() {
+  const auth = await authenticateTwinkly(twinklyIp);
+  twinklySession = { ip: twinklyIp, ...auth, obtainedAtMs: Date.now() };
+  console.log(`[tree-daemon] Authenticated with Twinkly (${twinklyIp})`);
+
+  try {
+    const layoutRes = await twinklyHttp(twinklyIp, 'GET', '/xled/v1/led/layout/full', {
+      headers: { 'X-Auth-Token': auth.tokenBase64 },
+    });
+    if (layoutRes.json && layoutRes.json.code === 1000 && Array.isArray(layoutRes.json.coordinates)) {
+      const parsed = parseTwinklyLayout(layoutRes.json);
+      if (parsed.length > 0) {
+        leds = parsed;
+        layoutSource = layoutRes.json.source || '3d';
+        console.log(`[tree-daemon] Loaded ${leds.length} LEDs from Twinkly (${layoutSource} scan)`);
       }
-    } catch (err) {
-      console.warn('[tree-daemon] Layout fetch failed, keeping current map:', err.message);
     }
+  } catch (err) {
+    console.warn('[tree-daemon] Layout fetch failed, keeping current map:', err.message);
   }
+}
 
-  if (enterRtMode) {
-    await twinklyHttp(twinklyIp, 'POST', '/xled/v1/led/mode', {
+/** Sets the tree's mode. The tree honours only its latest login, so a rejected token logs in again once. */
+async function postTwinklyMode(mode) {
+  const post = () =>
+    twinklyHttp(twinklyIp, 'POST', '/xled/v1/led/mode', {
       headers: {
         'Content-Type': 'application/json',
         'X-Auth-Token': twinklySession.tokenBase64,
       },
-      body: JSON.stringify({ mode: 'rt' }),
+      body: JSON.stringify({ mode }),
     });
+  let res = await post();
+  if (res.json?.code === 1000) return;
+  console.warn(`[tree-daemon] Twinkly refused mode=${mode} (HTTP ${res.status}); logging in again`);
+  await loginTwinkly();
+  res = await post();
+  if (res.json?.code !== 1000) throw new Error(`Twinkly refused mode=${mode} (HTTP ${res.status})`);
+}
+
+/** While streaming, makes sure the tree is still taking frames, and takes it back if not. */
+async function checkTwinklyLive() {
+  if (!streamingActive || checkingLive) return;
+  checkingLive = true;
+  try {
+    const res = await twinklyHttp(twinklyIp, 'GET', '/xled/v1/led/mode', {
+      headers: { 'X-Auth-Token': twinklySession.tokenBase64 },
+    });
+    if (res.json?.code === 1000 && res.json.mode === 'rt') return;
+    console.warn(`[tree-daemon] Twinkly left real-time mode (${res.json?.mode ?? `HTTP ${res.status}`}); logging in again`);
+    await ensureTwinklyConnected(true, true);
+  } catch (err) {
+    console.warn('[tree-daemon] Twinkly live check failed:', err.message);
+  } finally {
+    checkingLive = false;
   }
 }
 
@@ -236,13 +270,7 @@ async function setTwinklyMode(mode) {
   if (!twinklyIp) return;
   try {
     await ensureTwinklyConnected(false);
-    await twinklyHttp(twinklyIp, 'POST', '/xled/v1/led/mode', {
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Auth-Token': twinklySession.tokenBase64,
-      },
-      body: JSON.stringify({ mode }),
-    });
+    await postTwinklyMode(mode);
     console.log(`[tree-daemon] Twinkly mode -> ${mode}`);
   } catch (err) {
     console.warn(`[tree-daemon] Failed to set Twinkly mode=${mode}:`, err.message);
@@ -386,11 +414,13 @@ function streamTick() {
 async function startStreaming() {
   if (streamingActive) return;
   try {
-    await ensureTwinklyConnected(true);
+    // A fresh login on every switch-on, so the tree comes back even if its last login was taken.
+    await ensureTwinklyConnected(true, true);
     streamingActive = true;
     lastTickMs = Date.now();
     const intervalMs = Math.max(30, Math.round(1000 / config.fps));
     streamTimer = setInterval(streamTick, intervalMs);
+    liveCheckTimer = setInterval(() => void checkTwinklyLive(), config.liveCheckMs);
     console.log(`[tree-daemon] Live UDP v3 stream started @ ${config.fps} fps (${config.byteOrder})`);
   } catch (err) {
     console.error('[tree-daemon] Failed to start Twinkly stream:', err.message);
@@ -403,6 +433,10 @@ async function stopStreaming(turnOffLights = true) {
   if (streamTimer) {
     clearInterval(streamTimer);
     streamTimer = null;
+  }
+  if (liveCheckTimer) {
+    clearInterval(liveCheckTimer);
+    liveCheckTimer = null;
   }
   if (wasStreaming && turnOffLights) {
     await setTwinklyMode('off');
